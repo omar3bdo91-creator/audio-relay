@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f172a">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg">
+<title>المستقبل الصوتي</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --fg:#e2e8f0; --muted:#94a3b8; --ok:#22c55e; --bad:#ef4444; --acc:#38bdf8; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--fg); font-family:system-ui,"Segoe UI",Tahoma,sans-serif;
+         display:flex; align-items:center; justify-content:center; padding:20px; }
+  .card { width:100%; max-width:420px; background:var(--card); border-radius:20px; padding:24px; box-shadow:0 10px 30px #0006; }
+  h1 { margin:0 0 4px; font-size:22px; } p.sub { margin:0 0 20px; color:var(--muted); font-size:14px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:14px 0 6px; }
+  input[type=text], input[type=password] { width:100%; padding:12px; border-radius:12px; border:1px solid #334155; background:#0b1220; color:var(--fg); font-size:16px; direction:ltr; }
+  button { width:100%; margin-top:20px; padding:16px; font-size:18px; font-weight:700; border:0; border-radius:14px; background:var(--acc); color:#04121f; cursor:pointer; }
+  button.stop { background:var(--bad); color:#fff; }
+  .row { display:flex; align-items:center; gap:10px; margin-top:18px; }
+  .dot { width:12px; height:12px; border-radius:50%; background:#64748b; flex:none; }
+  .dot.ok { background:var(--ok); box-shadow:0 0 10px var(--ok); } .dot.warn { background:#f59e0b; } .dot.bad { background:var(--bad); }
+  #status { font-size:15px; }
+  .meter { height:10px; background:#0b1220; border-radius:6px; overflow:hidden; margin-top:14px; }
+  .meter > div { height:100%; width:0; background:linear-gradient(90deg,var(--ok),#facc15,var(--bad)); transition:width .08s; }
+  input[type=range] { width:100%; }
+  .small { font-size:12px; color:var(--muted); margin-top:12px; line-height:1.6; }
+  .chk { display:flex; gap:8px; align-items:center; margin-top:14px; font-size:14px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>🎧 المستقبل الصوتي</h1>
+  <p class="sub">استمع إلى الصوت المرسل من حاسوبك من أي مكان عبر الإنترنت.</p>
+
+  <div id="form">
+    <label for="room">رمز الغرفة (نفس الرمز في إعدادات المرسل)</label>
+    <input id="room" type="password" autocomplete="off" placeholder="مثال: my-secret-room-123">
+    <label for="server">عنوان الخادم (اتركه فارغاً لاستخدام هذا الموقع)</label>
+    <input id="server" type="text" placeholder="wss://example.onrender.com">
+  </div>
+
+  <button id="btn">▶ ابدأ الاستماع</button>
+
+  <div class="row"><span id="dot" class="dot"></span><span id="status">غير متصل</span></div>
+  <div class="meter"><div id="lvl"></div></div>
+
+  <label for="vol">مستوى الصوت</label>
+  <input id="vol" type="range" min="0" max="3" step="0.05" value="1">
+
+  <div class="chk"><input id="wake" type="checkbox" checked><label for="wake" style="margin:0">إبقاء الشاشة مضاءة أثناء الاستماع</label></div>
+
+  <div class="small" id="info"></div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+$('room').value = localStorage.room || '';
+$('server').value = localStorage.server || '';
+
+let ctx, gain, ws, playing = false, nextTime = 0, fmt = { codec: 'mulaw', rate: 16000 };
+let wakeLock = null, reconnectTimer = null, bytes = 0, lastLevel = 0;
+const TARGET_DELAY = 0.30;   // ثوانٍ من التخزين المؤقت لامتصاص تذبذب الشبكة
+const MAX_DELAY = 1.20;      // إذا تراكم التأخير أكثر من هذا نتخلص منه
+
+function setStatus(text, cls) { $('status').textContent = text; $('dot').className = 'dot ' + (cls || ''); }
+
+// فك ترميز μ-law (8 بت) إلى Float32
+const MULAW = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  const u = ~i & 0xff, sign = u & 0x80, exp = (u >> 4) & 7, man = u & 0x0f;
+  let s = ((man << 3) + 0x84) << exp; s -= 0x84;
+  MULAW[i] = (sign ? -s : s) / 32768;
+}
+function decode(buf) {
+  if (fmt.codec === 'pcm16') {
+    const i16 = new Int16Array(buf), out = new Float32Array(i16.length);
+    for (let i = 0; i < i16.length; i++) out[i] = i16[i] / 32768;
+    return out;
+  }
+  const u8 = new Uint8Array(buf), out = new Float32Array(u8.length);
+  for (let i = 0; i < u8.length; i++) out[i] = MULAW[u8[i]];
+  return out;
+}
+
+function play(samples) {
+  if (!samples.length) return;
+  let peak = 0; for (let i = 0; i < samples.length; i += 4) peak = Math.max(peak, Math.abs(samples[i]));
+  lastLevel = Math.max(peak, lastLevel * 0.85);
+  const b = ctx.createBuffer(1, samples.length, fmt.rate);
+  b.copyToChannel(samples, 0);
+  const src = ctx.createBufferSource();
+  src.buffer = b; src.connect(gain);
+  const now = ctx.currentTime;
+  if (nextTime < now || nextTime - now > MAX_DELAY) nextTime = now + TARGET_DELAY; // إعادة ضبط عند الانقطاع أو التراكم
+  src.start(nextTime);
+  nextTime += b.duration;
+}
+
+function connect() {
+  const room = $('room').value.trim();
+  let base = $('server').value.trim();
+  if (!base) base = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host;
+  base = base.replace(/^http/, 'ws').replace(/\/+$/, '').replace(/\/ws$/, '');
+  setStatus('جارٍ الاتصال بالخادم…', 'warn');
+  ws = new WebSocket(base + '/ws?role=listener&room=' + encodeURIComponent(room));
+  ws.binaryType = 'arraybuffer';
+  ws.onmessage = (e) => {
+    if (typeof e.data === 'string') {
+      const m = JSON.parse(e.data);
+      if (m.type === 'status') {
+        if (m.format) fmt = m.format;
+        if (m.senderOnline) setStatus('متصل — يتم استقبال الصوت ✅', 'ok');
+        else setStatus('متصل بالخادم — بانتظار تشغيل المرسل على الحاسوب…', 'warn');
+      }
+      return;
+    }
+    bytes += e.data.byteLength;
+    play(decode(e.data));
+  };
+  ws.onclose = (e) => {
+    if (!playing) return;
+    if (e.code === 4001) { setStatus('رمز الغرفة قصير جداً (6 أحرف على الأقل)', 'bad'); stop(); return; }
+    setStatus('انقطع الاتصال — إعادة المحاولة…', 'bad');
+    reconnectTimer = setTimeout(connect, 2000);
+  };
+}
+
+async function requestWake() {
+  if (!$('wake').checked || !('wakeLock' in navigator) || document.visibilityState !== 'visible') return;
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+}
+
+async function start() {
+  if ($('room').value.trim().length < 6) { setStatus('أدخل رمز غرفة من 6 أحرف على الأقل', 'bad'); return; }
+  localStorage.room = $('room').value.trim(); localStorage.server = $('server').value.trim();
+  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
+  gain = gain || ctx.createGain(); gain.gain.value = +$('vol').value; gain.connect(ctx.destination);
+  playing = true; nextTime = 0;
+  $('btn').textContent = '■ إيقاف'; $('btn').className = 'stop'; $('form').style.display = 'none';
+  if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: 'بث صوتي من الحاسوب', artist: 'المستقبل الصوتي' });
+  requestWake();
+  connect();
+}
+function stop() {
+  playing = false; clearTimeout(reconnectTimer);
+  if (ws) ws.close();
+  if (wakeLock) { wakeLock.release(); wakeLock = null; }
+  $('btn').textContent = '▶ ابدأ الاستماع'; $('btn').className = ''; $('form').style.display = '';
+  if (!/رمز/.test($('status').textContent)) setStatus('غير متصل', '');
+}
+
+$('btn').onclick = () => playing ? stop() : start();
+$('vol').oninput = () => { if (gain) gain.gain.value = +$('vol').value; };
+document.addEventListener('visibilitychange', () => { if (playing && document.visibilityState === 'visible') { requestWake(); ctx && ctx.resume(); } });
+
+setInterval(() => {
+  $('lvl').style.width = Math.min(100, lastLevel * 140) + '%'; lastLevel *= 0.9;
+}, 100);
+setInterval(() => {
+  if (!playing) { $('info').textContent = ''; return; }
+  const kbps = (bytes * 8 / 1000 / 2).toFixed(0); bytes = 0;
+  const lag = ctx ? Math.max(0, nextTime - ctx.currentTime).toFixed(2) : 0;
+  $('info').textContent = `الترميز: ${fmt.codec} @ ${fmt.rate}Hz · ${kbps} kbps · تأخير التخزين: ${lag} ث`;
+}, 2000);
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+</script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: audio-relay
+    runtime: node
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: SENDER_KEY
+        generateValue: true
